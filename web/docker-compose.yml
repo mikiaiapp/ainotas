@@ -1,0 +1,20 @@
+# AiNotas server. Portainer: Stacks > Add stack > Repository (compose path: web/docker-compose.yml), or `docker compose up -d --build`.
+# First start: read the setup code with `docker compose logs ainotas | grep "Setup code"`, or set ADMIN_PASSWORD below.
+# Create the data folder on the NAS BEFORE deploying and give its absolute path in DATA_PATH.
+services:
+  ainotas:
+    build: .
+    container_name: ainotas
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      # Database + audio + encryption key. Back this folder up.
+      # On a NAS use an ABSOLUTE folder created beforehand, e.g. DATA_PATH=/volume1/docker/ainotas/data
+      - ${DATA_PATH:-./data}:/data
+    environment:
+      APP_URL: ""               # public https address, only needed to create share links (e.g. https://ainotas.example.com)
+      ADMIN_NAME: "admin"       # name of the first admin account (only used with ADMIN_PASSWORD)
+      ADMIN_PASSWORD: ""        # optional, min 10 characters; empty = use the setup code from the log
+      CORS_ORIGINS: ""          # only for browser use of the app (exact origins, comma separated); the iPhone app needs none
+      APP_SECRET: ""            # optional; empty = random key stored in DATA_PATH/.secret

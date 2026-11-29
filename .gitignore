@@ -1,0 +1,28 @@
+# Private working notes and analysis (family details, reference app analysis): never in the public repo
+replica/
+.claude/
+
+# Dependencies and builds
+node_modules/
+.next/
+.expo/
+dist/
+web-build/
+*.tsbuildinfo
+next-env.d.ts
+
+# Secrets and data: never commit
+.env
+.env.*
+!.env.example
+/data/
+/web/data/
+*.db
+*.db-wal
+*.db-shm
+.secret
+setup-code.txt
+
+# OS and editor
+.DS_Store
+Thumbs.db
