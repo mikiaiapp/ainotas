@@ -13,6 +13,8 @@ WORKDIR /app
 ENV NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0 DATA_DIR=/data
 COPY --from=build /app/.next/standalone ./
 COPY --from=build /app/.next/static ./.next/static
+# account administration: docker exec -it ainotas node scripts/usuarios.mjs
+COPY --from=build /app/scripts ./scripts
 RUN mkdir -p /data && chown -R node:node /data /app
 USER node
 VOLUME /data

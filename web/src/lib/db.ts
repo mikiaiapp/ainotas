@@ -11,13 +11,22 @@ const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
 
 create table if not exists users (
-  id text primary key, name text not null unique collate nocase, password_hash text not null,
-  role text not null check (role in ('admin','member')), disabled integer not null default 0, created_at text not null);
+  id text primary key, email text not null unique collate nocase, password_hash text not null,
+  verified integer not null default 0, verify_hash text,
+  reset_hash text, reset_expires text,
+  totp_secret text, totp_enabled integer not null default 0, totp_step integer not null default 0,
+  failed_count integer not null default 0, locked_until text,
+  disabled integer not null default 0, created_at text not null);
 
 create table if not exists sessions (
   token_hash text primary key, user_id text not null references users(id) on delete cascade,
-  created_at text not null, last_used_at text not null);
+  created_at text not null, last_used_at text not null, expires_at text not null);
 create index if not exists sessions_user on sessions(user_id);
+
+create table if not exists passkeys (
+  id text primary key, user_id text not null references users(id) on delete cascade, public_key text not null, counter integer not null default 0,
+  transports text, device_type text, backed_up integer not null default 0, name text not null, created_at text not null, last_used text);
+create index if not exists passkeys_user on passkeys(user_id);
 
 create table if not exists templates (
   id text primary key, user_id text references users(id) on delete cascade, name text not null, category text not null default 'general',

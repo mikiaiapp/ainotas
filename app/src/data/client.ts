@@ -1,5 +1,5 @@
 // Connection to YOUR server: session storage (secure on the phone), and a small HTTP client.
-// TEMPORARY AUTH: name + password against /api/login. The final user system (email, 2FA, passkeys) replaces login/setup only.
+// Closed accounts: e-mail + password, then the code of the authenticator app (mandatory). The server gives the session only after both.
 import * as SecureStore from "expo-secure-store";
 import { useSyncExternalStore } from "react";
 import { Platform } from "react-native";
@@ -57,7 +57,7 @@ export const normalizeUrl = (u: string) => {
 };
 
 const friendly: Record<number, string> = {
-  400: "Los datos no son válidos.", 401: "Nombre o contraseña incorrectos.", 403: "No tienes permiso para esto.", 404: "No se encontró.",
+  400: "Los datos no son válidos.", 401: "Correo o contraseña incorrectos.", 403: "No tienes permiso para esto.", 404: "No se encontró.",
   409: "No se puede hacer ahora mismo.", 413: "El archivo es demasiado grande.", 429: "Demasiados intentos. Espera un minuto.", 500: "Error del servidor.",
 };
 
@@ -85,23 +85,31 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
 }
 
 // ---------- sign in / out ----------
-export async function checkServer(url: string): Promise<{ needsSetup: boolean }> {
-  return api<{ needsSetup: boolean }>("GET", "/api/setup", undefined, { baseUrl: normalizeUrl(url), auth: false });
+export async function checkServer(url: string): Promise<void> {
+  await api("GET", "/api/health", undefined, { baseUrl: normalizeUrl(url), auth: false });
 }
 
-export async function login(url: string, name: string, password: string) {
-  const baseUrl = normalizeUrl(url);
-  const r = await api<{ token: string; user: Me }>("POST", "/api/login", { name, password }, { baseUrl, auth: false });
-  await saveSession({ url: baseUrl, token: r.token, user: r.user });
-}
+const open = <T,>(url: string, path: string, body: object) => api<T>("POST", path, body, { baseUrl: normalizeUrl(url), auth: false });
 
-export async function setupAdmin(url: string, name: string, password: string, setupCode: string) {
-  const baseUrl = normalizeUrl(url);
-  const r = await api<{ token: string; user: Me }>("POST", "/api/setup", { name, password, setup_code: setupCode }, { baseUrl, auth: false });
-  await saveSession({ url: baseUrl, token: r.token, user: r.user });
+export type LoginStep = { requires2fa?: boolean; requires2faSetup?: boolean; ticket: string };
+/** Step 1: e-mail + password. The server answers with the next step; it never gives a session yet. */
+export const loginStart = (url: string, email: string, password: string) => open<LoginStep>(url, "/api/auth/login", { email: email.trim(), password });
+/** Step 2: the 6-digit code of the authenticator app -> session. */
+export async function loginCode(url: string, ticket: string, code: string) {
+  const r = await open<{ token: string; user: Me }>(url, "/api/auth/login/2fa", { ticket, code: code.trim() });
+  await saveSession({ url: normalizeUrl(url), token: r.token, user: r.user });
 }
+/** First sign-in: get the authenticator secret, then confirm it with its first code -> session. */
+export const setup2fa = (url: string, ticket: string) => open<{ secret: string; otpauth: string }>(url, "/api/auth/2fa/setup", { ticket });
+export async function enable2fa(url: string, ticket: string, code: string) {
+  const r = await open<{ token: string; user: Me }>(url, "/api/auth/2fa/enable", { ticket, code: code.trim() });
+  await saveSession({ url: normalizeUrl(url), token: r.token, user: r.user });
+}
+export const registerAccount = (url: string, email: string, password: string) => open<{ message: string }>(url, "/api/auth/register", { email: email.trim(), password });
+export const resendVerification = (url: string, email: string) => open<{ message: string }>(url, "/api/auth/resend", { email: email.trim() });
+export const forgotPassword = (url: string, email: string) => open<{ message: string }>(url, "/api/auth/forgot", { email: email.trim() });
 
-export async function logout() {
-  try { await api("POST", "/api/logout", {}); } catch { /* sign out locally anyway */ }
+export async function logout(everywhere = false) {
+  try { await api("POST", "/api/logout", everywhere ? { all: true } : {}); } catch { /* sign out locally anyway */ }
   await saveSession(null);
 }

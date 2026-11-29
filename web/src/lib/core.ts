@@ -1,29 +1,35 @@
 // HTTP helpers and authentication. Every route is authenticated by default (route); public ones use publicRoute.
-// Family accounts: an admin creates accounts; everyone's recordings are private to them, admins included.
+// Closed family accounts (ALLOWED_EMAILS); everyone's recordings are private to them, the owner included.
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { get, nowIso, run } from "./db";
+import { isOwner } from "./config";
 import { allow, sha256 } from "./security";
 
 export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
-export type User = { id: string; name: string; role: "admin" | "member" };
+export type User = { id: string; email: string; name: string; role: "admin" | "member" };
 
 export const clientIp = (req: Request) => (req.headers.get("x-forwarded-for") ?? "local").split(",")[0].trim();
 
+/** Bearer token -> user. Only fully authenticated sessions exist (password + second factor, or a passkey). */
 export function authenticate(req: Request): User {
   const h = req.headers.get("authorization") ?? "";
   const token = h.startsWith("Bearer ") ? h.slice(7) : "";
   if (!token) throw new HttpError(401, "Not signed in");
   const hash = sha256(token);
-  const u = get<User & { disabled: number }>(
-    "select u.id, u.name, u.role, u.disabled from sessions s join users u on u.id = s.user_id where s.token_hash = ?", hash);
-  if (!u || u.disabled) throw new HttpError(401, "Not signed in");
+  const u = get<{ id: string; email: string; disabled: number; verified: number; expires_at: string }>(
+    "select u.id, u.email, u.disabled, u.verified, s.expires_at from sessions s join users u on u.id = s.user_id where s.token_hash = ?", hash);
+  if (!u || u.disabled || !u.verified || u.expires_at < nowIso()) throw new HttpError(401, "Not signed in");
   run("update sessions set last_used_at = ? where token_hash = ?", nowIso(), hash);
-  return { id: u.id, name: u.name, role: u.role };
+  return toUser(u);
 }
+
+/** The first address of ALLOWED_EMAILS is the owner (edits provider keys and the household default); everyone else is a member. */
+export const toUser = (u: { id: string; email: string }): User =>
+  ({ id: u.id, email: u.email, name: u.email.split("@")[0], role: isOwner(u.email) ? "admin" : "member" });
 
 export const requireAdmin = (u: User) => { if (u.role !== "admin") throw new HttpError(403, "Admins only"); };
 

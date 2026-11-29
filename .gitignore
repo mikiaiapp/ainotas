@@ -21,7 +21,6 @@ next-env.d.ts
 *.db-wal
 *.db-shm
 .secret
-setup-code.txt
 
 # OS and editor
 .DS_Store

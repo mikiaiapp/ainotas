@@ -1,7 +1,7 @@
 // Shapes the app works with. The client (api.ts) maps the server's snake_case answers into these.
 export type Status = "recording" | "uploading" | "uploaded" | "processing" | "ready" | "failed";
 
-export type Me = { id: string; name: string; role: "admin" | "member" };
+export type Me = { id: string; email: string; name: string; role: "admin" | "member" };
 
 export type Speaker = { id: string; label: string; displayName?: string };
 export type Segment = { id: string; seq: number; startMs: number; endMs: number; speakerId: string | null; text: string };

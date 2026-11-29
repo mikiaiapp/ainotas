@@ -1,5 +1,5 @@
 # AiNotas server. Portainer: Stacks > Add stack > Repository (compose path: web/docker-compose.yml), or `docker compose up -d --build`.
-# First start: read the setup code with `docker compose logs ainotas | grep "Setup code"`, or set ADMIN_PASSWORD below.
+# Required: ALLOWED_EMAILS, APP_URL and JWT_SECRET (without them the server does not start). Accounts: README, section "Accounts".
 # Create the data folder on the NAS BEFORE deploying and give its absolute path in DATA_PATH.
 services:
   ainotas:
@@ -13,8 +13,17 @@ services:
       # On a NAS use an ABSOLUTE folder created beforehand, e.g. DATA_PATH=/volume1/docker/ainotas/data
       - ${DATA_PATH:-./data}:/data
     environment:
-      APP_URL: ""               # public https address, only needed to create share links (e.g. https://ainotas.example.com)
-      ADMIN_NAME: "admin"       # name of the first admin account (only used with ADMIN_PASSWORD)
-      ADMIN_PASSWORD: ""        # optional, min 10 characters; empty = use the setup code from the log
-      CORS_ORIGINS: ""          # only for browser use of the app (exact origins, comma separated); the iPhone app needs none
-      APP_SECRET: ""            # optional; empty = random key stored in DATA_PATH/.secret
+      ALLOWED_EMAILS: ${ALLOWED_EMAILS:?list the e-mails allowed to sign up, comma separated; the first one is the owner}
+      APP_URL: ${APP_URL:?public https address of this server, e.g. https://ainotas.example.com}
+      JWT_SECRET: ${JWT_SECRET:?random text of at least 16 characters that signs the login steps}
+      # Account e-mails (verification and password recovery): central service OR SMTP; with neither they are written to the log.
+      CENTRAL_EMAIL_URL: ${CENTRAL_EMAIL_URL:-}
+      CENTRAL_EMAIL_KEY: ${CENTRAL_EMAIL_KEY:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}   # only for browser use of the app (exact origins, comma separated); the iPhone app needs none
+      APP_SECRET: ${APP_SECRET:-}       # optional; empty = random key stored in DATA_PATH/.secret (encrypts provider keys and 2FA secrets)

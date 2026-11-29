@@ -1,4 +1,4 @@
-// S14 Settings: my provider choice (with price / free limits), keys for the admin, password, sign out.
+// S14 Settings: my provider choice (with price / free limits), keys for the owner, password, sign out.
 import { useRouter } from "expo-router";
 import { useState } from "react";
 import { Linking, Pressable, ScrollView, Text, View } from "react-native";
@@ -40,7 +40,7 @@ function ProviderCard({ kind, p, selected, isDefault, isAdmin, onSaved, onError 
 
       {isAdmin ? (
         <View style={{ gap: space[2], borderTopWidth: 1, borderTopColor: color.border, paddingTop: space[2] }}>
-          <Button label={open ? "Ocultar configuración" : "Configurar (administrador)"} variant="ghost" onPress={() => setOpen(!open)} />
+          <Button label={open ? "Ocultar configuración" : "Configurar (propietario)"} variant="ghost" onPress={() => setOpen(!open)} />
           {open ? (
             <>
               {p.needsKey ? <Field label={p.hasKey ? "Clave API (ya guardada; escribe otra para cambiarla)" : "Clave API"} value={key} onChangeText={setKey} secureTextEntry placeholder={p.hasKey ? "••••••••" : ""} /> : null}
@@ -81,14 +81,14 @@ export default function Settings() {
     <ScrollView style={screenStyle.page} contentContainerStyle={[screenStyle.content, { gap: space[5], paddingBottom: space[8] }]}>
       <View style={{ gap: space[1] }}>
         <Text style={screenStyle.h2}>Sesión</Text>
-        <Text style={screenStyle.body}>{session?.user.name}{isAdmin ? " (administrador)" : ""}</Text>
+        <Text style={screenStyle.body}>{session?.user.email}{isAdmin ? " (propietario)" : ""}</Text>
         <Text style={screenStyle.muted}>{session?.url}</Text>
       </View>
       <ErrorBanner message={actionError ?? error} onRetry={error ? reload : undefined} />
       {!data && !error ? <Skeleton lines={4} /> : null}
       {data ? <Group kind="stt" title="Transcripción (voz a texto)" group={data.stt} isAdmin={isAdmin} onSaved={reload} onError={setActionError} /> : null}
       {data ? <Group kind="llm" title="Modelo de texto (resumen, mapa, tareas y chat)" group={data.llm} isAdmin={isAdmin} onSaved={reload} onError={setActionError} /> : null}
-      {!isAdmin ? <Text style={screenStyle.muted}>Las claves de los proveedores las introduce el administrador. Tú eliges cuál usar entre los configurados.</Text> : null}
+      {!isAdmin ? <Text style={screenStyle.muted}>Las claves de los proveedores las introduce el propietario de la cuenta. Tú eliges cuál usar entre los configurados.</Text> : null}
 
       <View style={{ gap: space[2] }}>
         <Text style={screenStyle.h2}>Cuenta</Text>
@@ -101,6 +101,7 @@ export default function Settings() {
           </View>
         )}
         <Button label="Cerrar sesión" variant="danger" onPress={async () => { await logout(); router.replace("/login"); }} />
+        <Button label="Cerrar sesión en todos mis dispositivos" variant="secondary" onPress={async () => { await logout(true); router.replace("/login"); }} />
       </View>
       <View style={{ height: radius.lg }} />
     </ScrollView>

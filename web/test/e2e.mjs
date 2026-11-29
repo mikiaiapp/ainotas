@@ -1,13 +1,21 @@
-// End-to-end test against a running server (multi-user). Usage: node e2e.mjs <baseUrl> <setupCode> <dbPath> <audioDir>
+// End-to-end test against a running server (closed accounts, multi-user).
+// Usage: node e2e.mjs <baseUrl> <dbPath> <audioDir>
+// The server must be started EMPTY with: ALLOWED_EMAILS=papa@example.com,marta@example.com,lucia@example.com  APP_URL=<baseUrl>
+//   JWT_SECRET=<16+ characters>  CENTRAL_EMAIL_URL=http://127.0.0.1:$MAIL_PORT  CENTRAL_EMAIL_KEY=test   (MAIL_PORT default 3299).
+// This script plays the central mail service: it receives the account e-mails and follows their links. No real mail is sent.
 // Uses the demo providers only; real providers need your own keys and are NOT covered here.
+import { createServer } from "node:http";
+import { createHmac } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
-const [base, code, dbPath, audioDir] = process.argv.slice(2);
+const [base, dbPath, audioDir] = process.argv.slice(2);
+const MAIL_PORT = Number(process.env.MAIL_PORT || 3299);
 let pass = 0, fail = 0;
 const ok = (name, cond, extra = "") => { (cond ? pass++ : fail++); console.log(`${cond ? "PASS" : "FAIL"}  ${name}${cond ? "" : "  " + extra}`); };
+let ipSeq = 1; // every call comes from a different address, so the per-IP rate limits only show up in the test made for them
 const call = async (method, path, { token, json, headers = {}, raw } = {}) => {
-  const res = await fetch(base + path, { method, redirect: "manual", headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(json ? { "content-type": "application/json" } : {}), ...headers }, body: raw ?? (json ? JSON.stringify(json) : undefined) });
+  const res = await fetch(base + path, { method, redirect: "manual", headers: { "x-forwarded-for": `10.1.${ipSeq >> 8}.${ipSeq++ & 255}`, ...(token ? { authorization: `Bearer ${token}` } : {}), ...(json ? { "content-type": "application/json" } : {}), ...headers }, body: raw ?? (json ? JSON.stringify(json) : undefined) });
   let data = null; const ct = res.headers.get("content-type") ?? "";
   if (ct.includes("json")) data = await res.json().catch(() => null);
   return { status: res.status, data, res };
@@ -15,41 +23,106 @@ const call = async (method, path, { token, json, headers = {}, raw } = {}) => {
 const wait = async (fn, ms = 40000) => { const t = Date.now(); while (Date.now() - t < ms) { const v = await fn(); if (v) return v; await new Promise((r) => setTimeout(r, 700)); } return null; };
 const PW = "correct horse battery";
 
+// ---------- the "central mail service" of the test: keeps every e-mail it is asked to send
+const mails = [];
+const mailServer = createServer((req, res) => {
+  let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => { try { mails.push(JSON.parse(b)); } catch { /* ignore */ } res.setHeader("content-type", "application/json"); res.end('{"success":true}'); });
+}).listen(MAIL_PORT, "127.0.0.1");
+const mailTo = async (to, subject) => wait(async () => [...mails].reverse().find((m) => m.to === to && m.subject.startsWith(subject)), 8000);
+const tokenOf = (m) => new URL(/https?:\/\/\S+/.exec(m.text)[0]).searchParams.get("token");
+
+// ---------- TOTP (same algorithm as an authenticator app)
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const unb32 = (s) => { let bits = ""; for (const c of s) bits += B32.indexOf(c).toString(2).padStart(5, "0"); const o = []; for (let i = 0; i + 8 <= bits.length; i += 8) o.push(parseInt(bits.slice(i, i + 8), 2)); return Buffer.from(o); };
+const totp = (secret, offset = 0) => { const m = Buffer.alloc(8); m.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000) + offset)); const h = createHmac("sha1", unb32(secret)).update(m).digest(); const o = h[h.length - 1] & 15; return String((h.readUInt32BE(o) & 0x7fffffff) % 1000000).padStart(6, "0"); };
+const secrets = {};
+const resetSteps = () => { const w = new DatabaseSync(dbPath); w.exec("update users set totp_step = 0, failed_count = 0, locked_until = null"); w.close(); };
+/** Full sign-in with password + authenticator code (resets the one-use window first, so tests can sign in several times). */
+const signIn = async (email, password = PW) => {
+  resetSteps();
+  const s1 = await call("POST", "/api/auth/login", { json: { email, password } });
+  if (!s1.data?.requires2fa) return s1;
+  return call("POST", "/api/auth/login/2fa", { json: { ticket: s1.data.ticket, code: totp(secrets[email]) } });
+};
+const MAIL = { papa: "papa@example.com", marta: "marta@example.com", lucia: "lucia@example.com" };
+
 // ---------- public / unauthenticated
 ok("health is public", (await call("GET", "/api/health")).status === 200);
-ok("needs setup on first run", (await call("GET", "/api/setup")).data?.needsSetup === true);
-for (const [m, p] of [["GET", "/api/recordings"], ["GET", "/api/settings"], ["GET", "/api/users"], ["GET", "/api/me"], ["GET", "/api/templates"]])
-  ok(`${p} without token -> 401`, (await call(m, p)).status === 401);
+for (const [m, p] of [["GET", "/api/recordings"], ["GET", "/api/settings"], ["GET", "/api/me"], ["GET", "/api/templates"], ["GET", "/api/users"], ["POST", "/api/setup"]])
+  ok(`${p} without token -> 401/404`, [401, 404, 405].includes((await call(m, p)).status));
 ok("garbage token -> 401", (await call("GET", "/api/recordings", { token: "nope" })).status === 401);
+const landing = await fetch(base + "/");
+ok("landing page is public and has no maximum-scale", landing.status === 200 && !/maximum-scale|user-scalable=no/.test(await landing.text()));
 
-// ---------- first-run setup creates the admin
-ok("setup with wrong code -> 403", (await call("POST", "/api/setup", { json: { name: "papa", password: PW, setup_code: "wrong" } })).status === 403);
-ok("setup with short password -> 400", (await call("POST", "/api/setup", { json: { name: "papa", password: "short", setup_code: code } })).status === 400);
-const setup = await call("POST", "/api/setup", { json: { name: "papa", password: PW, setup_code: code } });
-const A = setup.data?.token;
-ok("setup creates the admin and signs in", setup.status === 200 && !!A && setup.data.user.role === "admin");
-ok("setup cannot be repeated", (await call("POST", "/api/setup", { json: { name: "otro", password: "another password!", setup_code: code } })).status === 409);
-ok("login wrong password -> 401", (await call("POST", "/api/login", { json: { name: "papa", password: "bad password here" } })).status === 401);
-ok("login unknown user -> same 401", (await call("POST", "/api/login", { json: { name: "nadie", password: PW } })).status === 401);
-const adminLogin = await call("POST", "/api/login", { json: { name: "PAPA", password: PW } });
-ok("login is case-insensitive on the name", adminLogin.status === 200 && adminLogin.data?.user?.name === "papa");
+// ---------- closed sign-up
+const reg = (email, password = PW) => call("POST", "/api/auth/register", { json: { email, password } });
+const r1 = await reg("intruso@example.com");
+const r2 = await reg(MAIL.papa);
+ok("a not allowed address gets the same answer (list cannot be probed)", r1.status === 200 && r2.status === 200 && r1.data.message === r2.data.message);
+await new Promise((r) => setTimeout(r, 1500));
+ok("no e-mail is sent to a not allowed address", !mails.some((m) => m.to === "intruso@example.com"));
+ok("invalid e-mail -> 400", (await reg("no-es-un-correo")).status === 400);
+ok("short password -> 400", (await reg(MAIL.marta, "short")).status === 400);
+const vm = await mailTo(MAIL.papa, "Verifica tu cuenta en AiNotas");
+ok("allowed address gets the verification e-mail with a link", !!vm && /\/\?action=verify&token=[0-9a-f]{64}/.test(vm.text) && vm.fromName === "AiNotas");
+const dbr = new DatabaseSync(dbPath, { readOnly: true });
+ok("no account exists for the not allowed address", dbr.prepare("select count(*) c from users where email = 'intruso@example.com'").get().c === 0);
+ok("verification token is stored hashed", !dbr.prepare("select verify_hash from users where email = ?").get(MAIL.papa).verify_hash.includes(tokenOf(vm)));
+dbr.close();
+
+// ---------- verification, then the second factor is mandatory
+ok("login before verification -> 403", (await call("POST", "/api/auth/login", { json: { email: MAIL.papa, password: PW } })).status === 403);
+ok("login with a wrong password -> 401 (same message)", (await call("POST", "/api/auth/login", { json: { email: MAIL.papa, password: "bad password here" } })).data?.error === "Credenciales inválidas");
+ok("login unknown user -> same 401", (await call("POST", "/api/auth/login", { json: { email: "nadie@example.com", password: PW } })).data?.error === "Credenciales inválidas");
+ok("bad verification token -> 400", (await call("POST", "/api/auth/verify", { json: { token: "f".repeat(64) } })).status === 400);
+const resent = await call("POST", "/api/auth/resend", { json: { email: MAIL.papa } });
+const vm2 = await wait(async () => mails.find((m) => m.to === MAIL.papa && m.subject.endsWith("(Reenvío)")), 8000);
+ok("resend sends a new link and the old one stops working", resent.status === 200 && !!vm2 && (await call("POST", "/api/auth/verify", { json: { token: tokenOf(vm) } })).status === 400);
+ok("verify with the new link", (await call("POST", "/api/auth/verify", { json: { token: tokenOf(vm2) } })).status === 200);
+ok("verification link is single use", (await call("POST", "/api/auth/verify", { json: { token: tokenOf(vm2) } })).status === 400);
+
+/** Registers, verifies by the e-mail link and sets the authenticator up. Returns the session. */
+const onboard = async (email, withRegister = true) => {
+  if (withRegister) { await reg(email); const m = await mailTo(email, "Verifica tu cuenta en AiNotas"); await call("POST", "/api/auth/verify", { json: { token: tokenOf(m) } }); }
+  const s1 = await call("POST", "/api/auth/login", { json: { email, password: PW } });
+  if (!s1.data?.requires2faSetup) return { s1 };
+  const setup = await call("POST", "/api/auth/2fa/setup", { json: { ticket: s1.data.ticket } });
+  secrets[email] = setup.data.secret;
+  const bad = await call("POST", "/api/auth/2fa/enable", { json: { ticket: s1.data.ticket, code: "000000" } });
+  const en = await call("POST", "/api/auth/2fa/enable", { json: { ticket: s1.data.ticket, code: totp(setup.data.secret) } });
+  return { s1, setup, bad, en };
+};
+const pa = await onboard(MAIL.papa, false);
+ok("first sign-in asks to set the authenticator up (no session yet)", pa.s1.status === 200 && pa.s1.data.requires2faSetup === true && !pa.s1.data.token);
+ok("setup returns the secret and an otpauth address", /^[A-Z2-7]{32}$/.test(pa.setup.data.secret) && pa.setup.data.otpauth.startsWith("otpauth://totp/AiNotas"));
+ok("wrong first code -> 401", pa.bad.status === 401);
+const A = pa.en.data?.token;
+ok("right first code turns 2FA on and signs in", pa.en.status === 200 && !!A && pa.en.data.user.email === MAIL.papa);
+ok("the owner is the first allowed e-mail (role admin)", pa.en.data.user.role === "admin" && pa.en.data.user.name === "papa");
+ok("2FA setup cannot be redone once active", (await call("POST", "/api/auth/2fa/setup", { json: { ticket: pa.s1.data.ticket } })).status === 409);
+const l1 = await call("POST", "/api/auth/login", { json: { email: MAIL.papa, password: PW } });
+ok("next sign-in asks for the code, never gives a session by password alone", l1.data?.requires2fa === true && !l1.data.token);
+const wrongCode = await call("POST", "/api/auth/login/2fa", { json: { ticket: l1.data.ticket, code: "123456" } });
+ok("wrong code -> 401", wrongCode.status === 401);
+ok("a ticket of another kind is not accepted", (await call("POST", "/api/auth/login/2fa", { json: { ticket: pa.s1.data.ticket, code: totp(secrets[MAIL.papa]) } })).status === 401);
+ok("tampered ticket -> 401", (await call("POST", "/api/auth/login/2fa", { json: { ticket: l1.data.ticket.slice(0, -2) + "xx", code: totp(secrets[MAIL.papa]) } })).status === 401);
+resetSteps();
+const good = totp(secrets[MAIL.papa]);
+const t1 = await call("POST", "/api/auth/login/2fa", { json: { ticket: l1.data.ticket, code: good } });
+ok("right code signs in", t1.status === 200 && !!t1.data.token);
+const l2 = await call("POST", "/api/auth/login", { json: { email: MAIL.papa, password: PW } });
+ok("a code cannot be used twice", (await call("POST", "/api/auth/login/2fa", { json: { ticket: l2.data.ticket, code: good } })).status === 401);
 ok("GET /api/me", (await call("GET", "/api/me", { token: A })).data?.user?.role === "admin");
+ok("login is case-insensitive on the e-mail", (await call("POST", "/api/auth/login", { json: { email: "PAPA@Example.com", password: PW } })).data?.requires2fa === true);
 
-// ---------- family accounts
-const mk = (name, role) => call("POST", "/api/users", { token: A, json: { name, password: PW, role } });
-const marta = await mk("marta", "member"), lucia = await mk("lucia", "member");
-ok("admin creates two family accounts", marta.status === 200 && lucia.status === 200);
-ok("duplicate name rejected (case-insensitive)", (await mk("MARTA", "member")).status === 409);
-ok("short password rejected", (await call("POST", "/api/users", { token: A, json: { name: "x1", password: "short" } })).status === 400);
-const M = (await call("POST", "/api/login", { json: { name: "marta", password: PW } })).data?.token;
-const L = (await call("POST", "/api/login", { json: { name: "lucia", password: PW } })).data?.token;
-ok("members can sign in", !!M && !!L);
-ok("member cannot list users", (await call("GET", "/api/users", { token: M })).status === 403);
-ok("member cannot create users", (await call("POST", "/api/users", { token: M, json: { name: "intruso", password: PW } })).status === 403);
-ok("member cannot make themself admin", (await call("PATCH", `/api/users/${marta.data.id}`, { token: M, json: { role: "admin" } })).status === 403);
-ok("admin lists users with recording counts", (await call("GET", "/api/users", { token: A })).data?.users?.length === 3);
-ok("last active admin cannot be demoted", (await call("PATCH", `/api/users/${setup.data.user.id}`, { token: A, json: { role: "member" } })).status === 409);
-ok("last active admin cannot be deleted", (await call("DELETE", `/api/users/${setup.data.user.id}`, { token: A })).status === 409);
+// ---------- family accounts (same closed sign-up)
+const ma = await onboard(MAIL.marta), lu = await onboard(MAIL.lucia);
+const M = ma.en.data?.token, L = lu.en.data?.token;
+ok("family members register, verify and set up the authenticator", !!M && !!L && ma.en.data.user.role === "member" && lu.en.data.user.role === "member");
+ok("the list of users is gone (no admin screen)", (await call("GET", "/api/users", { token: A })).status === 404);
+const dbc = new DatabaseSync(dbPath, { readOnly: true });
+ok("authenticator secrets are encrypted at rest", dbc.prepare("select totp_secret from users where email = ?").get(MAIL.papa).totp_secret.startsWith("enc:v1:"));
+dbc.close();
 
 // ---------- settings, pricing info, key encryption, who may change what
 const s0 = await call("GET", "/api/settings", { token: A });
@@ -203,28 +276,51 @@ ok("owner deletes recording", (await call("DELETE", `/api/recordings/${id}`, { t
 ok("audio file removed from disk", readdirSync(audioDir).length === before - 1);
 ok("deleted recording is gone", (await call("GET", `/api/recordings/${id}`, { token: M })).status === 404);
 
-// ---------- password change, disable, delete account
+// ---------- password change, recovery, lock-out
 ok("change password needs the current one", (await call("PATCH", "/api/me", { token: M, json: { current: "wrong password!", next: "a brand new password" } })).status === 403);
-const M2 = (await call("POST", "/api/login", { json: { name: "marta", password: PW } })).data.token;
+ok("change password needs 10+ characters", (await call("PATCH", "/api/me", { token: M, json: { current: PW, next: "short" } })).status === 400);
+const M2 = (await signIn(MAIL.marta)).data.token;
 ok("change password", (await call("PATCH", "/api/me", { token: M, json: { current: PW, next: "a brand new password" } })).status === 200);
 ok("other sessions are signed out after a password change", (await call("GET", "/api/me", { token: M2 })).status === 401 && (await call("GET", "/api/me", { token: M })).status === 200);
-ok("old password stops working, new one works", (await call("POST", "/api/login", { json: { name: "marta", password: PW } })).status === 401 && (await call("POST", "/api/login", { json: { name: "marta", password: "a brand new password" } })).status === 200);
+ok("old password stops working, new one works", (await call("POST", "/api/auth/login", { json: { email: MAIL.marta, password: PW } })).status === 401 && (await call("POST", "/api/auth/login", { json: { email: MAIL.marta, password: "a brand new password" } })).data?.requires2fa === true);
 
-ok("admin disables Lucia", (await call("PATCH", `/api/users/${lucia.data.id}`, { token: A, json: { disabled: true } })).status === 200);
-ok("disabled user's token stops working", (await call("GET", "/api/recordings", { token: L })).status === 401);
-ok("disabled user cannot sign in", (await call("POST", "/api/login", { json: { name: "lucia", password: PW } })).status === 401);
-ok("admin re-enables and resets her password", (await call("PATCH", `/api/users/${lucia.data.id}`, { token: A, json: { disabled: false, password: "lucia new password" } })).status === 200);
+const f1 = await call("POST", "/api/auth/forgot", { json: { email: MAIL.lucia } }), f2 = await call("POST", "/api/auth/forgot", { json: { email: "nadie@example.com" } });
+ok("forgot password answers the same for unknown accounts", f1.status === 200 && f2.status === 200 && f1.data.message === f2.data.message);
+const rm = await mailTo(MAIL.lucia, "Recuperación de Contraseña - AiNotas");
+ok("recovery e-mail with a link that lasts 1 hour", !!rm && /\/\?action=reset&token=[0-9a-f]{64}/.test(rm.text) && rm.html.includes("expira en 1 hora"));
+ok("reset rejects a short password", (await call("POST", "/api/auth/reset", { json: { token: tokenOf(rm), password: "short" } })).status === 400);
+ok("reset rejects an invalid token", (await call("POST", "/api/auth/reset", { json: { token: "a".repeat(64), password: "lucia new password" } })).status === 400);
+ok("reset with the link changes the password and closes her sessions", (await call("POST", "/api/auth/reset", { json: { token: tokenOf(rm), password: "lucia new password" } })).status === 200 && (await call("GET", "/api/me", { token: L })).status === 401);
+ok("the reset link is single use", (await call("POST", "/api/auth/reset", { json: { token: tokenOf(rm), password: "another new password" } })).status === 400);
+ok("after a reset the authenticator code is still required", (await call("POST", "/api/auth/login", { json: { email: MAIL.lucia, password: "lucia new password" } })).data?.requires2fa === true);
+const dbe = new DatabaseSync(dbPath);
+dbe.prepare("update users set reset_hash = 'x', reset_expires = '2000-01-01T00:00:00.000Z' where email = ?").run(MAIL.marta);
+dbe.close();
+ok("an expired reset link is rejected", (await call("POST", "/api/auth/reset", { json: { token: "x", password: "whatever password" } })).status === 400);
+
+// lock-out: 5 wrong passwords lock the account for 15 minutes, even for the right password
+for (let i = 0; i < 5; i++) await call("POST", "/api/auth/login", { json: { email: MAIL.lucia, password: "wrong wrong wrong" } });
+const locked = await call("POST", "/api/auth/login", { json: { email: MAIL.lucia, password: "lucia new password" } });
+ok("5 failed attempts lock the account (429), even with the right password", locked.status === 429);
+resetSteps();
+
+// ---------- sign out everywhere, command line administration, rate limits
+const t2 = (await signIn(MAIL.papa)).data?.token, t3 = (await signIn(MAIL.papa)).data?.token;
+ok("logout invalidates this token only", (await call("POST", "/api/logout", { token: t2 })).status === 200 && (await call("GET", "/api/me", { token: t2 })).status === 401 && (await call("GET", "/api/me", { token: t3 })).status === 200);
+ok("logout everywhere closes every session", (await call("POST", "/api/logout", { token: t3, json: { all: true } })).status === 200 && (await call("GET", "/api/me", { token: A })).status === 401);
 const lfiles = readdirSync(audioDir).length;
-ok("admin deletes Lucia's account", (await call("DELETE", `/api/users/${lucia.data.id}`, { token: A })).status === 200);
-ok("her recordings and audio are gone", readdirSync(audioDir).length === lfiles - 1 && (await call("GET", "/api/users", { token: A })).data.users.length === 2);
-
-// ---------- logout and rate limits
-const t2 = (await call("POST", "/api/login", { json: { name: "papa", password: PW } })).data?.token;
-ok("logout invalidates the token", (await call("POST", "/api/logout", { token: t2 })).status === 200 && (await call("GET", "/api/me", { token: t2 })).status === 401);
+const { spawnSync } = await import("node:child_process");
+const cli = (...a) => spawnSync(process.execPath, [new URL("../scripts/usuarios.mjs", import.meta.url).pathname, ...a], { env: { ...process.env, DATA_DIR: dbPath.replace(/\/app\.db$/, "") }, encoding: "utf8" });
+ok("CLI lists the accounts", cli("listar").stdout.includes(MAIL.papa) && cli("listar").stdout.includes("autenticador=sí"));
+ok("CLI reset2fa makes the account set the authenticator up again", cli("reset2fa", MAIL.lucia).status === 0 && (await call("POST", "/api/auth/login", { json: { email: MAIL.lucia, password: "lucia new password" } })).data?.requires2faSetup === true);
+const newPw = /: (\S+)\s*$/.exec(cli("clave", MAIL.lucia).stdout)?.[1];
+ok("CLI clave sets a new random password", !!newPw && (await call("POST", "/api/auth/login", { json: { email: MAIL.lucia, password: newPw } })).status === 200);
+ok("CLI borrar deletes the account and its recordings and audio", cli("borrar", MAIL.lucia).status === 0 && readdirSync(audioDir).length === lfiles - 1 && !cli("listar").stdout.includes(MAIL.lucia));
 let limited = false;
-for (let i = 0; i < 12; i++) if ((await call("POST", "/api/login", { json: { name: "papa", password: "wrong wrong wrong" } })).status === 429) limited = true;
+for (let i = 0; i < 12; i++) if ((await call("POST", "/api/auth/login", { json: { email: "papa@example.com", password: "wrong wrong wrong" }, headers: { "x-forwarded-for": "9.9.9.9" } })).status === 429) limited = true;
 ok("login is rate limited (429)", limited);
 ok("no stray files left", existsSync(audioDir));
 
+mailServer.close();
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
