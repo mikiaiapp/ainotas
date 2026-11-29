@@ -7,7 +7,7 @@ services:
     container_name: ainotas
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "${PORT_EXTERNO:-3000}:3000"   # port published on the host (the container always listens on 3000)
     volumes:
       # Database + audio + encryption key. Back this folder up.
       # On a NAS use an ABSOLUTE folder created beforehand, e.g. DATA_PATH=/volume1/docker/ainotas/data

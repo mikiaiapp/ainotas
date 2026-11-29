@@ -58,6 +58,7 @@ Los correos de alta y de recuperación se envían por **una** de estas vías (en
 | `JWT_SECRET` | **Obligatoria**, 16 caracteres o más. Firma los pasos entre contraseña y código |
 | `CENTRAL_EMAIL_*`, `SMTP_*` | Envío de correo (arriba) |
 | `DATA_PATH` | Carpeta de datos del NAS (creada antes de desplegar) |
+| `PORT_EXTERNO` | Puerto del NAS donde se publica el servidor (3000 por defecto) |
 | `APP_SECRET` | Opcional. Cifra las claves de los proveedores y los secretos del autenticador; vacío = clave aleatoria en la carpeta de datos |
 | `CORS_ORIGINS` | Opcional. Solo para usar la app en el navegador |
 | `WEBAUTHN_RP_ID`, `WEBAUTHN_ORIGIN`, `APP_NAME` | Opcionales |
